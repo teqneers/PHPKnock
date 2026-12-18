@@ -4,9 +4,10 @@ on:
   push:
     branches: [master]
     tags: ['v*']
-  # weekly rebuild of the latest release to pick up base image (PHP) security fixes
+  # check every 6 hours: rebuild the latest release as soon as the FrankenPHP base image
+  # (PHP version, Debian packages) changes, so security fixes ship within hours
   schedule:
-    - cron: '0 4 * * 1'
+    - cron: '0 */6 * * *'
   workflow_dispatch:
 
 permissions:
@@ -21,10 +22,10 @@ jobs:
         with:
           fetch-depth: 0
 
-      # scheduled runs rebuild the latest release tag, so :latest gets the fresh base image
+      # scheduled and manual runs rebuild the latest release tag, so :latest gets the fresh base image
       - name: Check out latest release tag
         id: release
-        if: github.event_name == 'schedule'
+        if: github.event_name != 'push'
         run: |
           tag=$(git describe --tags --abbrev=0 --match 'v*')
           git checkout "$tag"
@@ -36,7 +37,27 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # compare the current base image digest with the one the published :latest was built from
+      - name: Check base image for updates
+        id: check
+        run: |
+          php_version=$(sed -n 's/^ARG PHP_VERSION=//p' docker/Dockerfile)
+          base_image="dunglas/frankenphp:${php_version}"
+          base_digest=$(docker buildx imagetools inspect "$base_image" --format '{{json .Manifest}}' | jq -r .digest)
+          echo "base_image=$base_image" >> "$GITHUB_OUTPUT"
+          echo "base_digest=$base_digest" >> "$GITHUB_OUTPUT"
+
+          build=true
+          if [ "${{ github.event_name }}" = "schedule" ]; then
+            published=$(docker buildx imagetools inspect ghcr.io/teqneers/phpknock:latest --format '{{json .Image}}' \
+              | jq -r '(.config // .["linux/amd64"].config).Labels["org.opencontainers.image.base.digest"] // empty' || true)
+            echo "base $base_image: $base_digest, published :latest built from: ${published:-unknown}"
+            [ "$published" = "$base_digest" ] && build=false
+          fi
+          echo "build=$build" >> "$GITHUB_OUTPUT"
+
       - uses: docker/metadata-action@v6
+        if: steps.check.outputs.build == 'true'
         id: meta
         with:
           images: ghcr.io/teqneers/phpknock
@@ -44,9 +65,13 @@ jobs:
             type=semver,pattern={{version}},value=${{ steps.release.outputs.tag }}
             type=semver,pattern={{major}}.{{minor}},value=${{ steps.release.outputs.tag }}
             type=ref,event=branch
-            type=raw,value=latest,enable=${{ github.event_name == 'schedule' }}
+            type=raw,value=latest,enable=${{ github.event_name != 'push' }}
+          labels: |
+            org.opencontainers.image.base.name=docker.io/${{ steps.check.outputs.base_image }}
+            org.opencontainers.image.base.digest=${{ steps.check.outputs.base_digest }}
 
       - uses: docker/bake-action@v7
+        if: steps.check.outputs.build == 'true'
         with:
           files: |
             docker/docker-bake.hcl
